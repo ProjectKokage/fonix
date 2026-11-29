@@ -228,16 +228,20 @@ The Apple auditor defaults to the exact Fonix reference-app inventory. A real
 consumer app with additional native frameworks selects
 `--ios-application-profile consumer`; that profile still inventories every
 Mach-O and signature, requires the declared, plist, app executable, hook, and
-packaged Fonix identities to agree, and rejects a separately packaged or
-dynamically linked ONNX Runtime. The consumer profiles take the app executable
-from `CFBundleExecutable`, so an app may name it something other than
-`Runner`; the reference profile still requires the exact `Runner` app.
+packaged Fonix identities to agree, admits Xcode's unlinked zero-code
+zero-symbol static-framework privacy-manifest stubs (`minos 100.0` with
+`PrivacyInfo.xcprivacy`), and rejects a separately packaged or dynamically
+linked ONNX Runtime. The consumer profiles take the app executable from
+`CFBundleExecutable`, so an app may name it something other than `Runner`; the
+reference profile still requires the exact `Runner` app.
 
 For the separately qualified SDK 27.0 shim, select `consumer-ios27` explicitly.
 Its [qualification and limits](evidence/2026-09-28-ios27-consumer.md) include
 the exact SDK/linker metadata, strict Simulator audit and CPU receipt, and
-static-only unsigned consumer device audit. It does not update or relax the
-historical reference gate's toolchain pins.
+static-only unsigned consumer device audit. For the Xcode 27.2 / iOS SDK 27.2 /
+`LD 27106.1` / Flutter 3.50 toolchain (`target_version: 15`), select
+`consumer-ios27.2`. None of the consumer profiles update or relax the historical
+reference gate's toolchain pins.
 
 The same job separately invokes
 `tool/ci/run_macos_reference_app_gate.py` for the committed `example/` source.

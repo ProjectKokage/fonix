@@ -10,12 +10,14 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import posixpath
 import re
 import stat
 import struct
 import subprocess
 import tempfile
 from typing import Any, Iterator, Sequence
+import xml.parsers.expat
 
 
 _MANIFEST_NAME = "fonix-native-artifact-manifest.json"
@@ -95,10 +97,19 @@ _MACHO_DYLIB_LOAD_KINDS = {
 _MACHO_CODE_SIGNATURE_COMMAND = 0x1D
 _MACHO_RPATH_COMMAND = 0x8000001C
 _MACHO_SEGMENT_64_COMMAND = 0x19
+_MACHO_LOAD_DYLIB_COMMAND = 0xC
 _MACHO_DYLIB_ID_COMMAND = 0xD
 _MACHO_UUID_COMMAND = 0x1B
 _MACHO_SYMTAB_COMMAND = 0x2
 _MACHO_DYSYMTAB_COMMAND = 0xB
+_MACHO_FUNCTION_STARTS_COMMAND = 0x26
+_MACHO_DATA_IN_CODE_COMMAND = 0x29
+_MACHO_SOURCE_VERSION_COMMAND = 0x2A
+_MACHO_ENCRYPTION_INFO_64_COMMAND = 0x2C
+_MACHO_BUILD_VERSION_COMMAND = 0x32
+_MACHO_DYLD_EXPORTS_TRIE_COMMAND = 0x80000033
+_MACHO_DYLD_CHAINED_FIXUPS_COMMAND = 0x80000034
+_MACHO_STATIC_PRIVACY_STUB_FLOOR = (100, 0, 0)
 _MACHO_EXECUTE_FILE_TYPE = 0x2
 _MACHO_DYLIB_FILE_TYPE = 0x6
 _MACHO_ARM64_ALL_SUBTYPE = 0
@@ -119,6 +130,25 @@ _MACHO_LINKEDIT_DATA_COMMANDS = {
     0x80000034,  # LC_DYLD_CHAINED_FIXUPS
 }
 _MACHO_DYLD_INFO_COMMANDS = {0x22, 0x80000022}
+_MACHO_ALLOWED_STUB_COMMANDS = frozenset(
+    {
+        _MACHO_SEGMENT_64_COMMAND,
+        _MACHO_LOAD_DYLIB_COMMAND,
+        _MACHO_DYLIB_ID_COMMAND,
+        _MACHO_UUID_COMMAND,
+        _MACHO_SYMTAB_COMMAND,
+        _MACHO_DYSYMTAB_COMMAND,
+        _MACHO_FUNCTION_STARTS_COMMAND,
+        _MACHO_DATA_IN_CODE_COMMAND,
+        _MACHO_SOURCE_VERSION_COMMAND,
+        _MACHO_ENCRYPTION_INFO_64_COMMAND,
+        _MACHO_BUILD_VERSION_COMMAND,
+        _MACHO_CODE_SIGNATURE_COMMAND,
+        _MACHO_DYLD_EXPORTS_TRIE_COMMAND,
+        _MACHO_DYLD_CHAINED_FIXUPS_COMMAND,
+        *_MACHO_DYLD_INFO_COMMANDS,
+    }
+)
 _IOS_FRAMEWORKS = (
     "Frameworks/App.framework",
     "Frameworks/Flutter.framework",
@@ -275,6 +305,19 @@ _IOS27_CONSUMER_PROFILE = "consumer-ios27"
 _IOS27_SHIM_DEPENDENCY_METADATA_SHA256 = (
     "9add32b23d4d1e7ad5fff4b9ebe35deadb6a3dd7b4bd684de17987e4ae55ac1b"
 )
+# Explicit Xcode 27.2 / iOS SDK 27.2 / LD 27106.1 consumer qualification.
+_IOS27_2_CONSUMER_PROFILE = "consumer-ios27.2"
+_IOS27_2_SHIM_DEPENDENCY_METADATA_SHA256 = (
+    "f6b45ae58a5499fc93ec5433fabf4d5765a20c52f580e8613c64c542a6006896"
+)
+_IOS_CONSUMER_PROFILES = frozenset(
+    {
+        "consumer",
+        _IOS27_CONSUMER_PROFILE,
+        _IOS27_2_CONSUMER_PROFILE,
+    }
+)
+_IOS_APPLICATION_PROFILES = ("reference", "consumer", _IOS27_CONSUMER_PROFILE, _IOS27_2_CONSUMER_PROFILE)
 _IOS_LOAD_COMMAND_KINDS_SHA256 = {
     "ios-device": {
         "Runner": "ba8bbc9870babc79cfb548ad7f722371160c3fc4a2b9209d14eebe2728fa2c76",
@@ -1320,7 +1363,14 @@ def _ios_framework_owner(relative_path: str) -> str:
     return "application"
 
 
-def _require_ios27_shim_build(data: bytes, platform_number: int) -> None:
+def _require_exact_shim_build(
+    data: bytes,
+    platform_number: int,
+    *,
+    sdk_version: int,
+    ld_version: int,
+    error_message: str,
+) -> None:
     """Check the build command after _macho_slice_facts validates its bounds."""
     command_count = struct.unpack_from("<I", data, 16)[0]
     offset = 32
@@ -1336,15 +1386,261 @@ def _require_ios27_shim_build(data: bytes, platform_number: int) -> None:
         32,
         platform_number,
         0x0F0100,
-        0x1B0000,
+        sdk_version,
         1,
         3,
-        0x699D0100,
-    )  # iOS 15.1 floor, SDK 27.0, LD 27037.1
+        ld_version,
+    )
     if builds != [expected]:
-        raise AppleApplicationAuditError(
-            "iOS 27 consumer shim requires the exact SDK 27.0 / LD 27037.1 build"
-        )
+        raise AppleApplicationAuditError(error_message)
+
+
+def _require_ios27_shim_build(data: bytes, platform_number: int) -> None:
+    """Verify the SDK 27.0 / LD 27037.1 build command."""
+    _require_exact_shim_build(
+        data,
+        platform_number,
+        sdk_version=0x1B0000,
+        ld_version=0x699D0100,
+        error_message="iOS 27 consumer shim requires the exact SDK 27.0 / LD 27037.1 build",
+    )
+
+
+def _require_ios27_2_shim_build(data: bytes, platform_number: int) -> None:
+    """Verify the SDK 27.2 / LD 27106.1 build command."""
+    _require_exact_shim_build(
+        data,
+        platform_number,
+        sdk_version=0x1B0200,
+        ld_version=0x69E20100,
+        error_message="iOS 27.2 consumer shim requires the exact SDK 27.2 / LD 27106.1 build",
+    )
+
+
+def _is_ios_static_framework_privacy_stub(
+    application: Path,
+    relative: str,
+    data: bytes,
+    facts: dict[str, Any],
+    binary_floor: tuple[int, int, int],
+) -> bool:
+    """Returns whether [relative] is Xcode's zero-code privacy-manifest stub.
+
+    Xcode embeds a 100.0-floor empty dylib wrapper for static SwiftPM/XCFramework
+    dependencies (such as Sentry-Static) purely to carry PrivacyInfo.xcprivacy.
+    """
+    if binary_floor != _MACHO_STATIC_PRIVACY_STUB_FLOOR:
+        return False
+    parts = relative.split("/")
+    if len(parts) != 3 or parts[0] != "Frameworks":
+        return False
+    framework_entry, name = parts[1], parts[2]
+    if not name or framework_entry != f"{name}.framework":
+        return False
+    if f"Frameworks/{framework_entry}" in _IOS_FRAMEWORKS:
+        return False
+    framework_dir = application / "Frameworks" / framework_entry
+    privacy_path = framework_dir / "PrivacyInfo.xcprivacy"
+    info_path = framework_dir / "Info.plist"
+    try:
+        _regular_file(privacy_path, "stub privacy manifest")
+        if privacy_path.stat().st_size > _MAX_MANIFEST_BYTES:
+            return False
+        privacy = plistlib.loads(privacy_path.read_bytes())
+        _regular_file(info_path, "stub Info.plist")
+        if info_path.stat().st_size > _MAX_MANIFEST_BYTES:
+            return False
+        info = plistlib.loads(info_path.read_bytes())
+    except (
+        AppleApplicationAuditError,
+        plistlib.InvalidFileException,
+        xml.parsers.expat.ExpatError,
+        OSError,
+        ValueError,
+    ):
+        return False
+    if not isinstance(privacy, dict) or not isinstance(info, dict):
+        return False
+    if info.get("CFBundlePackageType") != "FMWK" or info.get("CFBundleExecutable") != name:
+        return False
+    info_floor_text = info.get("MinimumOSVersion")
+    if not isinstance(info_floor_text, str) or not info_floor_text:
+        return False
+    try:
+        if _version(info_floor_text, "stub MinimumOSVersion") != _MACHO_STATIC_PRIVACY_STUB_FLOOR:
+            return False
+    except AppleApplicationAuditError:
+        return False
+
+    if facts.get("fileType") != _MACHO_DYLIB_FILE_TYPE:
+        return False
+    dylib_id = facts.get("dylibId")
+    if not isinstance(dylib_id, dict) or dylib_id.get("path") != f"@rpath/{framework_entry}/{name}":
+        return False
+    if facts.get("rpaths") != []:
+        return False
+    dylib_deps = facts.get("dylibDependencies")
+    if (
+        not isinstance(dylib_deps, list)
+        or len(dylib_deps) != 1
+        or not isinstance(dylib_deps[0], dict)
+        or dylib_deps[0].get("kind") != "load"
+        or dylib_deps[0].get("path") != "/usr/lib/libSystem.B.dylib"
+    ):
+        return False
+
+    command_count, command_bytes = struct.unpack_from("<II", data, 16)
+    offset = 32
+    commands_end = offset + command_bytes
+    segment_names: list[str] = []
+    seen_singletons: set[int] = set()
+    singleton_commands = {
+        _MACHO_DYLIB_ID_COMMAND,
+        _MACHO_LOAD_DYLIB_COMMAND,
+        _MACHO_SYMTAB_COMMAND,
+        _MACHO_DYSYMTAB_COMMAND,
+        _MACHO_DYLD_EXPORTS_TRIE_COMMAND,
+        _MACHO_DYLD_CHAINED_FIXUPS_COMMAND,
+    }
+    for _ in range(command_count):
+        if offset + 8 > commands_end:
+            return False
+        command, command_size = struct.unpack_from("<II", data, offset)
+        if command not in _MACHO_ALLOWED_STUB_COMMANDS:
+            return False
+        if command in singleton_commands:
+            if command in seen_singletons:
+                return False
+            seen_singletons.add(command)
+        if command == _MACHO_SEGMENT_64_COMMAND:
+            if command_size < 72:
+                return False
+            (
+                segment_name_bytes,
+                _,
+                vm_size,
+                file_offset,
+                file_size,
+                max_prot,
+                init_prot,
+                section_count,
+                _,
+            ) = struct.unpack_from("<16sQQQQiiII", data, offset + 8)
+            if command_size != 72 + section_count * 80:
+                return False
+            segment_name = segment_name_bytes.split(b"\0", 1)[0].decode("ascii", errors="replace")
+            segment_names.append(segment_name)
+            if segment_name == "__TEXT":
+                if (
+                    file_offset != 0
+                    or file_size != vm_size
+                    or file_size < commands_end
+                    or file_size > len(data)
+                    or max_prot != 5
+                    or init_prot != 5
+                ):
+                    return False
+                if any(data[commands_end:file_size]):
+                    return False
+                for section_index in range(section_count):
+                    section_offset = offset + 72 + section_index * 80
+                    section_size = struct.unpack_from("<Q", data, section_offset + 40)[0]
+                    rel_offset, rel_count, section_flags = struct.unpack_from(
+                        "<III", data, section_offset + 56
+                    )
+                    if (
+                        section_size != 0
+                        or rel_offset != 0
+                        or rel_count != 0
+                        or (section_flags & 0xFF) != 0
+                    ):
+                        return False
+            elif segment_name == "__LINKEDIT":
+                if (
+                    section_count != 0
+                    or max_prot != 1
+                    or init_prot != 1
+                    or file_size > vm_size
+                    or file_offset + file_size > len(data)
+                ):
+                    return False
+            else:
+                return False
+        elif command == _MACHO_SYMTAB_COMMAND:
+            if command_size != 24:
+                return False
+            symbol_count = struct.unpack_from("<I", data, offset + 12)[0]
+            if symbol_count != 0:
+                return False
+        elif command == _MACHO_DYSYMTAB_COMMAND:
+            if command_size != 80:
+                return False
+            dysym_fields = struct.unpack_from("<18I", data, offset + 8)
+            if any(dysym_fields[i] != 0 for i in range(1, 18, 2)):
+                return False
+        elif command in (
+            _MACHO_DYLD_EXPORTS_TRIE_COMMAND,
+            _MACHO_FUNCTION_STARTS_COMMAND,
+            _MACHO_DATA_IN_CODE_COMMAND,
+        ):
+            if command_size != 16:
+                return False
+            data_offset, data_size = struct.unpack_from("<II", data, offset + 8)
+            if data_size:
+                if data_offset + data_size > len(data) or any(
+                    data[data_offset : data_offset + data_size]
+                ):
+                    return False
+        elif command == _MACHO_DYLD_CHAINED_FIXUPS_COMMAND:
+            if command_size != 16:
+                return False
+            data_offset, data_size = struct.unpack_from("<II", data, offset + 8)
+            if data_size:
+                if data_size < 28 or data_offset + data_size > len(data):
+                    return False
+                (
+                    fixups_version,
+                    starts_offset,
+                    _,
+                    _,
+                    imports_count,
+                    _,
+                    _,
+                ) = struct.unpack_from("<7I", data, data_offset)
+                if (
+                    fixups_version != 0
+                    or imports_count != 0
+                    or starts_offset < 28
+                    or starts_offset + 4 > data_size
+                ):
+                    return False
+                seg_count = struct.unpack_from("<I", data, data_offset + starts_offset)[0]
+                if seg_count > 4 or starts_offset + 4 + seg_count * 4 > data_size:
+                    return False
+                seg_info_offsets = struct.unpack_from(
+                    f"<{seg_count}I", data, data_offset + starts_offset + 4
+                )
+                if any(seg_info_offsets):
+                    return False
+        elif command in _MACHO_DYLD_INFO_COMMANDS:
+            if command_size != 48:
+                return False
+            dyld_info = struct.unpack_from("<10I", data, offset + 8)
+            if any(dyld_info[i] != 0 for i in range(1, 10, 2)):
+                return False
+        elif command == _MACHO_ENCRYPTION_INFO_64_COMMAND:
+            if command_size != 24:
+                return False
+            crypt_size = struct.unpack_from("<I", data, offset + 12)[0]
+            if crypt_size != 0:
+                return False
+        offset += command_size
+    return (
+        len(segment_names) == 2
+        and set(segment_names) == {"__TEXT", "__LINKEDIT"}
+        and _MACHO_SYMTAB_COMMAND in seen_singletons
+        and _MACHO_DYSYMTAB_COMMAND in seen_singletons
+    )
 
 
 def _key_app_executable(
@@ -1607,7 +1903,7 @@ def _inventory_ios_application(
     nm: str,
     dyld_info: str,
 ) -> dict[str, Any]:
-    if application_profile not in {"reference", "consumer", _IOS27_CONSUMER_PROFILE}:
+    if application_profile not in _IOS_APPLICATION_PROFILES:
         raise AppleApplicationAuditError("unsupported iOS application profile")
     if application_profile == "reference" and executable != "Runner":
         raise AppleApplicationAuditError(
@@ -1625,6 +1921,10 @@ def _inventory_ios_application(
         if application_profile == _IOS27_CONSUMER_PROFILE:
             binary_profile[_IOS_SHIM_PATH]["dependencyMetadataSha256"] = (
                 _IOS27_SHIM_DEPENDENCY_METADATA_SHA256
+            )
+        elif application_profile == _IOS27_2_CONSUMER_PROFILE:
+            binary_profile[_IOS_SHIM_PATH]["dependencyMetadataSha256"] = (
+                _IOS27_2_SHIM_DEPENDENCY_METADATA_SHA256
             )
     framework_paths: set[str] = set()
     macho_paths: list[Path] = []
@@ -1731,19 +2031,34 @@ def _inventory_ios_application(
                 f"iOS Mach-O platform is wrong or ambiguous: {relative}"
             )
         binary_floor = build_versions[0][1]
-        if binary_floor > maximum_os:
-            raise AppleApplicationAuditError(
-                "iOS Mach-O deployment floor exceeds the declared/plist floor: "
-                f"{relative}"
-            )
         facts = _macho_slice_facts(slices[architecture], binary)
+        is_static_privacy_stub = False
+        if binary_floor > maximum_os:
+            if (
+                application_profile in _IOS_CONSUMER_PROFILES
+                and _is_ios_static_framework_privacy_stub(
+                    application,
+                    relative,
+                    slices[architecture],
+                    facts,
+                    binary_floor,
+                )
+            ):
+                is_static_privacy_stub = True
+            else:
+                raise AppleApplicationAuditError(
+                    "iOS Mach-O deployment floor exceeds the declared/plist floor: "
+                    f"{relative}"
+                )
         if application_profile == _IOS27_CONSUMER_PROFILE and relative == _IOS_SHIM_PATH:
             _require_ios27_shim_build(slices[architecture], platform_number)
+        elif application_profile == _IOS27_2_CONSUMER_PROFILE and relative == _IOS_SHIM_PATH:
+            _require_ios27_2_shim_build(slices[architecture], platform_number)
         expected_facts = binary_profile.get(relative)
         exact_facts_required = (
             application_profile == "reference" or relative == _IOS_SHIM_PATH
         )
-        if application_profile != "reference" and relative == executable:
+        if application_profile in _IOS_CONSUMER_PROFILES and relative == executable:
             if binary_floor != maximum_os:
                 raise AppleApplicationAuditError(
                     "iOS consumer app executable deployment floor differs from the "
@@ -1798,16 +2113,36 @@ def _inventory_ios_application(
                 )
         facts["dynamicDependencies"] = sorted(dependencies)
         facts["rpaths"] = [rpath_aliases.get(path, path) for path in rpaths]
-        binary_records.append(
-            {
-                "path": relative,
-                "owner": _ios_framework_owner(relative),
-                "architecture": architecture,
-                "machoPlatform": platform_number,
-                "minimumOs": ".".join(str(part) for part in binary_floor),
-                **facts,
-            }
-        )
+        record: dict[str, Any] = {
+            "path": relative,
+            "owner": _ios_framework_owner(relative),
+            "architecture": architecture,
+            "machoPlatform": platform_number,
+            "minimumOs": ".".join(str(part) for part in binary_floor),
+            **facts,
+        }
+        if is_static_privacy_stub:
+            record["staticPrivacyStub"] = True
+        binary_records.append(record)
+
+    for stub_record in binary_records:
+        if stub_record.get("staticPrivacyStub") is not True:
+            continue
+        stub_path = stub_record["path"]
+        stub_suffix = f"/{stub_path.removeprefix('Frameworks/')}"
+        for record in binary_records:
+            if record["path"] == stub_path:
+                continue
+            for dependency in record.get("dynamicDependencies", ()):
+                normalized = posixpath.normpath(dependency)
+                if (
+                    normalized == f"@rpath{stub_suffix}"
+                    or normalized == stub_path
+                    or normalized.endswith(stub_suffix)
+                ):
+                    raise AppleApplicationAuditError(
+                        f"iOS static-framework privacy stub is dynamically linked: {stub_path}"
+                    )
 
     frameworks = []
     framework_inventory = (
@@ -3405,6 +3740,7 @@ def _validate_reference_shim_hook_metadata(
     platform: str,
     *,
     application_minimum_os: tuple[int, int, int],
+    ios_application_profile: str = "reference",
 ) -> dict[str, Any]:
     _regular_file(packaged_shim, "packaged iOS shim")
     reference_shim = _regular_file(reference_shim, "prepackage reference shim")
@@ -3534,7 +3870,13 @@ def _validate_reference_shim_hook_metadata(
     ios = _object(code_assets.get("ios"), "Fonix hook iOS extension")
     _require_keys(ios, {"target_sdk", "target_version"}, "Fonix hook iOS extension")
     expected_sdk = "iphoneos" if platform == "ios-device" else "iphonesimulator"
-    if ios.get("target_sdk") != expected_sdk or ios.get("target_version") != 13:
+    expected_ios_target_version = (
+        15 if ios_application_profile == _IOS27_2_CONSUMER_PROFILE else 13
+    )
+    if (
+        ios.get("target_sdk") != expected_sdk
+        or ios.get("target_version") != expected_ios_target_version
+    ):
         raise AppleApplicationAuditError("Fonix hook iOS SDK contract changed")
     user_defines = _object(hook_input.get("user_defines"), "Fonix hook user defines")
     _require_keys(user_defines, {"workspace_pubspec"}, "Fonix hook user defines")
@@ -3650,6 +3992,7 @@ def _audit_ios_reference_shim(
     otool: str,
     nm: str,
     dyld_info: str,
+    ios_application_profile: str = "reference",
 ) -> dict[str, Any]:
     hook_metadata = _validate_reference_shim_hook_metadata(
         packaged_shim,
@@ -3658,6 +4001,7 @@ def _audit_ios_reference_shim(
         repository,
         platform,
         application_minimum_os=maximum_os,
+        ios_application_profile=ios_application_profile,
     )
     reference_shim = _regular_file(reference_shim, "prepackage reference shim")
     build_artifact = _object(
@@ -3985,6 +4329,7 @@ def audit_application(
             otool=otool,
             nm=nm,
             dyld_info=dyld_info,
+            ios_application_profile=ios_application_profile,
         )
     reported_macho_paths = [str(path) for path in binary_paths]
     if native_inventory is not None:
@@ -4150,12 +4495,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--application-minimum-os", required=True)
     parser.add_argument(
         "--ios-application-profile",
-        choices=("reference", "consumer", _IOS27_CONSUMER_PROFILE),
+        choices=_IOS_APPLICATION_PROFILES,
         default="reference",
         help=(
             "reference keeps the exact Fonix sample-app inventory; consumer "
             "audits every Mach-O while permitting additional app frameworks; "
-            "consumer-ios27 additionally selects the qualified SDK 27.0 shim"
+            "consumer-ios27 selects the qualified SDK 27.0 shim; "
+            "consumer-ios27.2 selects the qualified Xcode 27.2 / Flutter 3.50 "
+            "SDK 27.2 shim and iOS 15 hook floor"
         ),
     )
     parser.add_argument(
