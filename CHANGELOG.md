@@ -19,6 +19,11 @@
 - `tool/ci/fetch_pinned_macos_ort.py` reads the NuGet package and stages the
   macOS library as `libonnxruntime.1.dylib`; pass that path as
   `--reference-runtime`.
+- Added `--ios-application-profile consumer-ios27.2` to
+  `tool/ci/audit_apple_application.py` for Xcode 27.2 / iOS SDK 27.2 /
+  `LD 27106.1` and Flutter 3.50 (`target_version: 15`) consumer audits, and
+  admitted unlinked zero-code zero-symbol static-framework privacy-manifest
+  stubs (`minos 100.0` with `PrivacyInfo.xcprivacy`) in consumer profiles.
 
 ## 0.1.0-dev.1
 

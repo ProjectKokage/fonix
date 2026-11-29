@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import struct
 import subprocess
 import tempfile
@@ -163,6 +164,252 @@ _SYNTHETIC_IOS_MINIMUM_OS = {
     "Frameworks/Flutter.framework/Flutter": (15, 0, 0),
     "Frameworks/fonix_shim.framework/fonix_shim": (15, 1, 0),
 }
+
+
+def _synthetic_static_privacy_stub_bytes(
+    *,
+    name: str = "Sentry",
+    text_section_size: int = 0,
+    text_padding_nonzero: bool = False,
+    linkedit_section: bool = False,
+    symtab_count: int = 0,
+    dysymtab_external_count: int = 0,
+    dysymtab_indirect_count: int = 0,
+    exports_trie_bytes: bytes = b"\x00" * 8,
+    dependency_command: int = 0xC,
+    dependencies: tuple[str, ...] = ("/usr/lib/libSystem.B.dylib",),
+    rpaths: tuple[str, ...] = (),
+    file_type: int = audit_apple_application._MACHO_DYLIB_FILE_TYPE,
+    extra_commands: tuple[bytes, ...] = (),
+) -> bytes:
+    """Builds a minimal arm64 Mach-O resembling Xcode's static-framework stub."""
+    commands: list[bytes] = []
+    # 1. __TEXT segment with one __text section.
+    section = struct.pack(
+        "<16s16sQQIIIIIIII",
+        b"__text".ljust(16, b"\0"),
+        b"__TEXT".ljust(16, b"\0"),
+        0x4000,
+        text_section_size,
+        0x4000,
+        0,
+        0,
+        0,
+        0x80000400,
+        0,
+        0,
+        0,
+    )
+    commands.append(
+        struct.pack(
+            "<II16sQQQQiiII",
+            audit_apple_application._MACHO_SEGMENT_64_COMMAND,
+            72 + len(section),
+            b"__TEXT".ljust(16, b"\0"),
+            0,
+            0x4000,
+            0,
+            0x4000,
+            5,
+            5,
+            1,
+            0,
+        )
+        + section
+    )
+    # 2. __LINKEDIT segment.
+    exports_offset = 0x4000
+    linkedit_file_size = len(exports_trie_bytes) + 20
+    linkedit_sections = (
+        struct.pack(
+            "<16s16sQQIIIIIIII",
+            b"__mod_init_func".ljust(16, b"\0"),
+            b"__LINKEDIT".ljust(16, b"\0"),
+            0x4000,
+            8,
+            0x4000,
+            0,
+            0,
+            0,
+            0x9,
+            0,
+            0,
+            0,
+        )
+        if linkedit_section
+        else b""
+    )
+    commands.append(
+        struct.pack(
+            "<II16sQQQQiiII",
+            audit_apple_application._MACHO_SEGMENT_64_COMMAND,
+            72 + len(linkedit_sections),
+            b"__LINKEDIT".ljust(16, b"\0"),
+            0x4000,
+            0x4000,
+            0x4000,
+            linkedit_file_size,
+            1,
+            1,
+            1 if linkedit_section else 0,
+            0,
+        )
+        + linkedit_sections
+    )
+    # 3. LC_ID_DYLIB.
+    id_bytes = f"@rpath/{name}.framework/{name}".encode("utf-8") + b"\0"
+    id_size = 24 + len(id_bytes)
+    id_size += (-id_size) % 8
+    commands.append(
+        struct.pack(
+            "<IIIIII",
+            audit_apple_application._MACHO_DYLIB_ID_COMMAND,
+            id_size,
+            24,
+            1,
+            0,
+            0,
+        )
+        + id_bytes
+        + b"\0" * (id_size - 24 - len(id_bytes))
+    )
+    # 4. Dependencies & rpaths.
+    for dependency in dependencies:
+        dep_bytes = dependency.encode("utf-8") + b"\0"
+        dep_size = 24 + len(dep_bytes)
+        dep_size += (-dep_size) % 8
+        commands.append(
+            struct.pack(
+                "<IIIIII",
+                dependency_command,
+                dep_size,
+                24,
+                2,
+                0x10000,
+                0x10000,
+            )
+            + dep_bytes
+            + b"\0" * (dep_size - 24 - len(dep_bytes))
+        )
+    for rpath in rpaths:
+        rpath_bytes = rpath.encode("utf-8") + b"\0"
+        rpath_size = 12 + len(rpath_bytes)
+        rpath_size += (-rpath_size) % 8
+        commands.append(
+            struct.pack(
+                "<III",
+                audit_apple_application._MACHO_RPATH_COMMAND,
+                rpath_size,
+                12,
+            )
+            + rpath_bytes
+            + b"\0" * (rpath_size - 12 - len(rpath_bytes))
+        )
+    # 5. LC_SYMTAB, LC_DYSYMTAB, LC_DYLD_EXPORTS_TRIE, extra commands, LC_CODE_SIGNATURE.
+    commands.append(
+        struct.pack(
+            "<IIIIII",
+            audit_apple_application._MACHO_SYMTAB_COMMAND,
+            24,
+            exports_offset + len(exports_trie_bytes),
+            symtab_count,
+            exports_offset + len(exports_trie_bytes),
+            8,
+        )
+    )
+    commands.append(
+        struct.pack(
+            "<II18I",
+            audit_apple_application._MACHO_DYSYMTAB_COMMAND,
+            80,
+            0,
+            0,
+            0,
+            dysymtab_external_count,
+            dysymtab_external_count,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            dysymtab_indirect_count,
+            0,
+            0,
+            0,
+            0,
+        )
+    )
+    commands.append(
+        struct.pack(
+            "<IIII",
+            audit_apple_application._MACHO_DYLD_EXPORTS_TRIE_COMMAND,
+            16,
+            exports_offset,
+            len(exports_trie_bytes),
+        )
+    )
+    commands.extend(extra_commands)
+    signature_offset = exports_offset + len(exports_trie_bytes) + 16
+    commands.append(
+        struct.pack(
+            "<IIII",
+            audit_apple_application._MACHO_CODE_SIGNATURE_COMMAND,
+            16,
+            signature_offset,
+            4,
+        )
+    )
+    command_bytes = b"".join(commands)
+    header = struct.pack(
+        "<IiiIIIII",
+        0xFEEDFACF,
+        0x0100000C,
+        0,
+        file_type,
+        len(commands),
+        len(command_bytes),
+        0,
+        0,
+    )
+    data = bytearray(signature_offset + 4)
+    data[: 32 + len(command_bytes)] = header + command_bytes
+    if text_padding_nonzero:
+        data[32 + len(command_bytes)] = 0x90
+    data[exports_offset : exports_offset + len(exports_trie_bytes)] = exports_trie_bytes
+    data[signature_offset : signature_offset + 4] = b"SIG!"
+    return bytes(data)
+
+
+def _write_static_privacy_stub(
+    application: Path,
+    *,
+    name: str = "Sentry",
+    minimum_os_plist: str | None = "100.0",
+    include_privacy_manifest: bool = True,
+    bundle_type: str = "FMWK",
+    **macho_overrides: object,
+) -> Path:
+    framework_dir = application / "Frameworks" / f"{name}.framework"
+    framework_dir.mkdir(parents=True, exist_ok=True)
+    binary = framework_dir / name
+    binary.write_bytes(_synthetic_static_privacy_stub_bytes(name=name, **macho_overrides))
+    info: dict[str, object] = {
+        "CFBundleExecutable": name,
+        "CFBundlePackageType": bundle_type,
+    }
+    if minimum_os_plist is not None:
+        info["MinimumOSVersion"] = minimum_os_plist
+    (framework_dir / "Info.plist").write_bytes(plistlib.dumps(info))
+    if include_privacy_manifest:
+        (framework_dir / "PrivacyInfo.xcprivacy").write_bytes(
+            plistlib.dumps({"NSPrivacyTracking": False})
+        )
+    else:
+        (framework_dir / "PrivacyInfo.xcprivacy").unlink(missing_ok=True)
+    return binary
 
 
 def _synthetic_ios_macho(relative: str, **overrides: object) -> bytes:
@@ -1508,6 +1755,219 @@ class AppleApplicationIosPolicyTest(unittest.TestCase):
         ):
             self._inventory(application, application_profile="consumer-ios27")
 
+    def test_ios27_2_consumer_profile_checks_exact_build_and_metadata(self) -> None:
+        dependencies = (
+            (
+                0xC,
+                "/System/Library/Frameworks/Foundation.framework/Foundation",
+                329449736,
+                19660800,
+            ),
+            (0xC, "/System/Library/Frameworks/CoreML.framework/CoreML", 65536, 65536),
+            (0xC, "/usr/lib/libc++.1.dylib", 144187392, 65536),
+            (0xC, "/usr/lib/libSystem.B.dylib", 89073667, 65536),
+            (
+                0xC,
+                "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+                329449736,
+                9830400,
+            ),
+            (0xC, "/usr/lib/libobjc.A.dylib", 14942208, 65536),
+        )
+        build = (2, 0x0F0100, 0x1B0200, 1, 3, 0x69E20100)
+        shim = audit_apple_application._IOS_SHIM_PATH
+        with mock.patch.dict(
+            _SYNTHETIC_IOS_BINARY_OPTIONS[shim],
+            dependencies=dependencies,
+            build_version=build,
+        ):
+            temporary, application = _ios_application()
+            self.addCleanup(temporary.cleanup)
+            inventory = self._inventory(
+                application, application_profile="consumer-ios27.2"
+            )
+            self.assertEqual(inventory["profile"], "ios-device-consumer-ios27.2")
+            for index, value in (
+                (0, 7),
+                (1, 0x0F0000),
+                (2, 0x1B0000),
+                (3, 0),
+                (4, 1),
+                (5, 0x69E20200),
+            ):
+                changed = list(build)
+                changed[index] = value
+                (application / shim).write_bytes(
+                    _synthetic_ios_macho(shim, build_version=tuple(changed))
+                )
+                with (
+                    self.subTest(build=changed),
+                    self.assertRaisesRegex(
+                        audit_apple_application.AppleApplicationAuditError,
+                        "exact SDK 27.2",
+                    ),
+                ):
+                    self._inventory(
+                        application, application_profile="consumer-ios27.2"
+                    )
+            for field in (0, 2, 3):
+                changed_dependency = list(dependencies[0])
+                changed_dependency[field] += 1
+                (application / shim).write_bytes(
+                    _synthetic_ios_macho(
+                        shim,
+                        dependencies=(tuple(changed_dependency), *dependencies[1:]),
+                    )
+                )
+                with (
+                    self.subTest(field=field),
+                    self.assertRaises(
+                        audit_apple_application.AppleApplicationAuditError,
+                    ),
+                ):
+                    self._inventory(
+                        application, application_profile="consumer-ios27.2"
+                    )
+
+    def test_consumer_accepts_unlinked_static_privacy_stub_and_rejects_violations(
+        self,
+    ) -> None:
+        temporary, application = _ios_application()
+        self.addCleanup(temporary.cleanup)
+        _write_static_privacy_stub(application, name="Sentry")
+
+        inventory = self._inventory(
+            application,
+            minimum_os_overrides={
+                "Runner": "18.6",
+                "Frameworks/Sentry.framework/Sentry": "100.0",
+            },
+            maximum_os=(18, 6, 0),
+            application_profile="consumer",
+        )
+        by_path = {entry["path"]: entry for entry in inventory["machOBinaries"]}
+        self.assertTrue(by_path["Frameworks/Sentry.framework/Sentry"]["staticPrivacyStub"])
+
+        # Reference profile never admits extra frameworks/stubs.
+        with self.assertRaises(audit_apple_application.AppleApplicationAuditError):
+            self._inventory(
+                application,
+                minimum_os_overrides={
+                    "Runner": "18.6",
+                    "Frameworks/Sentry.framework/Sentry": "100.0",
+                },
+                maximum_os=(18, 6, 0),
+                application_profile="reference",
+            )
+
+        # Reject if the app dynamically links the stub (including non-canonical paths).
+        for bad_dep in (
+            "@rpath/Sentry.framework/Sentry",
+            "@rpath/Sentry.framework//Sentry",
+            "@rpath/Sentry.framework/./Sentry",
+            "Frameworks/Sentry.framework/Sentry",
+        ):
+            (application / "Runner").write_bytes(
+                _synthetic_ios_macho("Runner", dependencies=(bad_dep,))
+            )
+            with (
+                self.subTest(bad_dep=bad_dep),
+                self.assertRaisesRegex(
+                    audit_apple_application.AppleApplicationAuditError,
+                    "dynamically linked",
+                ),
+            ):
+                self._inventory(
+                    application,
+                    minimum_os_overrides={
+                        "Runner": "18.6",
+                        "Frameworks/Sentry.framework/Sentry": "100.0",
+                    },
+                    maximum_os=(18, 6, 0),
+                    application_profile="consumer",
+                )
+        (application / "Runner").write_bytes(_synthetic_ios_macho("Runner"))
+
+        # Reject stub violations: wrong minos, code/padding in __TEXT, section in
+        # __LINKEDIT, symbols/indirect symbols, exports, dyld info, disallowed load
+        # command, reexport dependency, missing/malformed PrivacyInfo.xcprivacy,
+        # wrong plist MinimumOSVersion, extra dylib.
+        for label, stub_kwargs, minos in (
+            ("non-100-minos", {}, "99.0"),
+            ("nonzero-text", {"text_section_size": 16}, "100.0"),
+            ("nonzero-text-padding", {"text_padding_nonzero": True}, "100.0"),
+            ("linkedit-section", {"linkedit_section": True}, "100.0"),
+            ("nonzero-symtab", {"symtab_count": 1}, "100.0"),
+            ("nonzero-dysymtab", {"dysymtab_external_count": 1}, "100.0"),
+            ("nonzero-indirect-syms", {"dysymtab_indirect_count": 1}, "100.0"),
+            ("nonzero-exports-trie", {"exports_trie_bytes": b"\x00\x01"}, "100.0"),
+            (
+                "disallowed-lc-main",
+                {"extra_commands": (struct.pack("<IIQQ", 0x80000028, 24, 0, 0),)},
+                "100.0",
+            ),
+            (
+                "nonzero-dyld-info-bind",
+                {
+                    "extra_commands": (
+                        struct.pack(
+                            "<II10I", 0x80000022, 48, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0
+                        ),
+                    )
+                },
+                "100.0",
+            ),
+            ("reexport-libsystem", {"dependency_command": 0x8000001F}, "100.0"),
+            ("missing-privacy-manifest", {"include_privacy_manifest": False}, "100.0"),
+            ("wrong-plist-floor", {"minimum_os_plist": "18.6"}, "100.0"),
+            (
+                "extra-dependency",
+                {
+                    "dependencies": (
+                        "/usr/lib/libSystem.B.dylib",
+                        "/System/Library/Frameworks/Foundation.framework/Foundation",
+                    )
+                },
+                "100.0",
+            ),
+        ):
+            _write_static_privacy_stub(application, name="Sentry", **stub_kwargs)
+            with (
+                self.subTest(violation=label),
+                self.assertRaisesRegex(
+                    audit_apple_application.AppleApplicationAuditError,
+                    "deployment floor exceeds",
+                ),
+            ):
+                self._inventory(
+                    application,
+                    minimum_os_overrides={
+                        "Runner": "18.6",
+                        "Frameworks/Sentry.framework/Sentry": minos,
+                    },
+                    maximum_os=(18, 6, 0),
+                    application_profile="consumer",
+                )
+
+        # Malformed XML PrivacyInfo.xcprivacy fails with AppleApplicationAuditError.
+        _write_static_privacy_stub(application, name="Sentry")
+        (application / "Frameworks/Sentry.framework/PrivacyInfo.xcprivacy").write_bytes(
+            b'<?xml version="1.0"?><plist>'
+        )
+        with self.assertRaisesRegex(
+            audit_apple_application.AppleApplicationAuditError,
+            "deployment floor exceeds",
+        ):
+            self._inventory(
+                application,
+                minimum_os_overrides={
+                    "Runner": "18.6",
+                    "Frameworks/Sentry.framework/Sentry": "100.0",
+                },
+                maximum_os=(18, 6, 0),
+                application_profile="consumer",
+            )
+
     def test_rejects_missing_or_extra_macho(self) -> None:
         for mutation in ("missing", "extra"):
             with self.subTest(mutation=mutation):
@@ -2343,6 +2803,72 @@ class AppleApplicationIosPolicyTest(unittest.TestCase):
         )
 
         self.assertEqual(result["status"], "validated")
+
+    def test_reference_hook_provenance_checks_ios_target_version_per_profile(
+        self,
+    ) -> None:
+        fixture = _hook_reference_fixture()
+        (
+            temporary,
+            application,
+            repository,
+            packaged,
+            reference,
+            input_path,
+            _,
+            hook_input,
+            _,
+        ) = fixture
+        self.addCleanup(temporary.cleanup)
+        ios_config = hook_input["config"]["extensions"]["code_assets"]["ios"]
+        assert isinstance(ios_config, dict)
+        ios_config["target_version"] = 15
+        input_path.write_text(json.dumps(hook_input), encoding="utf-8")
+
+        result = audit_apple_application._validate_reference_shim_hook_metadata(
+            packaged,
+            reference,
+            application,
+            repository,
+            "ios-device",
+            application_minimum_os=(15, 1, 0),
+            ios_application_profile="consumer-ios27.2",
+        )
+        self.assertEqual(result["status"], "validated")
+
+        for legacy_profile in ("reference", "consumer", "consumer-ios27"):
+            with (
+                self.subTest(profile=legacy_profile),
+                self.assertRaisesRegex(
+                    audit_apple_application.AppleApplicationAuditError,
+                    "iOS SDK contract changed",
+                ),
+            ):
+                audit_apple_application._validate_reference_shim_hook_metadata(
+                    packaged,
+                    reference,
+                    application,
+                    repository,
+                    "ios-device",
+                    application_minimum_os=(15, 1, 0),
+                    ios_application_profile=legacy_profile,
+                )
+
+        ios_config["target_version"] = 13
+        input_path.write_text(json.dumps(hook_input), encoding="utf-8")
+        with self.assertRaisesRegex(
+            audit_apple_application.AppleApplicationAuditError,
+            "iOS SDK contract changed",
+        ):
+            audit_apple_application._validate_reference_shim_hook_metadata(
+                packaged,
+                reference,
+                application,
+                repository,
+                "ios-device",
+                application_minimum_os=(15, 1, 0),
+                ios_application_profile="consumer-ios27.2",
+            )
 
     def test_reference_hook_provenance_rejects_same_inode_copy_and_app_path(
         self,

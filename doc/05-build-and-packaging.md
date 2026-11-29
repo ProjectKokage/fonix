@@ -292,8 +292,14 @@ Consumers built with Xcode 27.0 / SDK 27.0 can explicitly select
 `--ios-application-profile consumer-ios27`. It retains all consumer checks and
 requires the exact qualified shim SDK/linker and dependency metadata. The
 [September 28 qualification](evidence/2026-09-28-ios27-consumer.md) records the
-unsigned device audit and generated CPU Simulator result. The historical
-reference gate and the default profiles below keep their original pins.
+unsigned device audit and generated CPU Simulator result. Consumers built with
+Xcode 27.2 / iOS SDK 27.2 and Flutter 3.50 (native-assets `target_version: 15`)
+can explicitly select `--ios-application-profile consumer-ios27.2`, which checks
+the exact SDK 27.2 / `LD 27106.1` shim build and dependency metadata, accepts
+unlinked zero-code zero-symbol static-framework privacy stubs (such as
+`Sentry.framework` from `Sentry-Static`), and keeps the historical
+reference gate, `consumer`, and `consumer-ios27` profiles at their original
+pins.
 
 Preferred architecture:
 

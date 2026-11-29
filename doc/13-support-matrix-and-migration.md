@@ -109,6 +109,10 @@ dependency and load-command digests were not re-measured either.
 The [September 28 SDK 27.0 consumer qualification](evidence/2026-09-28-ios27-consumer.md)
 adds a strict arm64 iOS 27.0 Simulator CPU receipt and an unsigned Kokage
 arm64 device package audit through the explicit `consumer-ios27` profile.
+For Xcode 27.2 / iOS SDK 27.2 / Flutter 3.50 consumers, `consumer-ios27.2`
+separately checks the exact SDK 27.2 / `LD 27106.1` shim metadata and iOS 15
+hook contract, and consumer profiles accept unlinked zero-code zero-symbol
+static-framework privacy stubs (`minos 100.0` with `PrivacyInfo.xcprivacy`).
 The device result remains static-only; the historical reference profile and
 physical-device, provider, performance, and distribution gaps remain unchanged.
 
